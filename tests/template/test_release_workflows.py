@@ -415,9 +415,7 @@ def test_release_skill_gates_publish_on_user_ok() -> None:
     text = _skill_text("release")
     assert "AskUserQuestion" in text
     assert "release.yml" in text
-    assert "make skills_lock TAG=" in text
     assert "at most one paragraph" in text
-    assert "release-pin-v" in text
     # The skill never merges and never publishes without the user's OK.
     assert "never publish without the user's explicit OK for that release" in text
     assert "never merges anything" in text
@@ -703,3 +701,66 @@ def test_runbook_calls_the_actions_remotely_as_consumers_do() -> None:
     assert "skills-cli/package.json" in section4h  # the failure this step exists for
     results = _KIT.read_text().split("## 7. Results", 1)[1]
     assert "| 4h |" in results
+
+
+# --- a template release must change a skill consumers install ------------------
+#
+# Consumer repos' nightly skills update moves every pinned skill to the template's
+# newest release and auto-merges it, whether or not a skill changed. So the
+# template repo's release config lists the skills changed since the last
+# published release, and recommends not releasing when none did. That is this
+# repo's concern, not a consumer's: it lives in .agents/skill-config/release.md,
+# which `make init` deletes and `npx skills` never copies, never in the skill.
+
+_RELEASE_CONFIG = _REPO / ".agents" / "skill-config" / "release.md"
+
+
+def test_the_shipped_release_skill_has_no_template_release_check() -> None:
+    text = _skill_text("release")
+    assert "-- .agents/skills/" not in text
+    assert "recommend not releasing" not in text
+    assert "changes no skill" not in text
+
+
+def test_the_shipped_release_skill_has_no_re_pin_step() -> None:
+    text = _skill_text("release")
+    assert "## Step 7" not in text
+    assert "re-pin" not in text
+    assert "make skills_lock" not in text
+    assert "release-pin-v" not in text
+    # The shared "Repo config first" preamble names it; the steps must not.
+    assert "scripts/init_template.py" not in text.split("## Overview", 1)[1]
+
+
+def test_the_template_release_config_offers_the_re_pin_pr() -> None:
+    config = _RELEASE_CONFIG.read_text()
+    section = config.split("## After Step 6: re-pin the skills", 1)[1]
+    # Offered, never automatic; opened on the user's OK and merged by the user.
+    assert "AskUserQuestion" in section
+    assert "git switch -c release-pin-vX.Y.Z origin/main" in section
+    assert "make skills_lock TAG=vX.Y.Z" in section
+    assert ".github/template-skills-lock.json" in section
+    assert "pr-check-scope" in section and "resolve-pr-concerns" in section
+    assert "The user merges it." in section
+    assert "Merging the re-pin PR, or opening it without the user's OK." in config
+
+
+def test_the_template_release_config_shows_the_changed_skills() -> None:
+    config = _RELEASE_CONFIG.read_text()
+    assert "git fetch origin --tags" in config
+    assert "git diff --stat <last published tag> origin/main -- .agents/skills/" in (
+        config
+    )
+    # No changed skill: recommend not releasing; go on only by the user's choice.
+    assert "recommend not releasing" in config
+    assert "chooses to release anyway" in config
+    assert "Step 4" in config and "changed skills" in config
+    assert "make init" in config  # says why consumers never see it
+
+
+def test_readme_says_a_template_release_should_change_a_skill() -> None:
+    readme = " ".join(_readme().split())
+    release = readme.split("## Cutting a release", 1)[1].split("## Prerequisites")[0]
+    assert "changes no skill" in release
+    assert "`.agents/skill-config/release.md`" in release
+    assert "`make init` deletes that file" in release
