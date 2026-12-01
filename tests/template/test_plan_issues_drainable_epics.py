@@ -1,0 +1,155 @@
+"""Pin plan-issues' application of the drainable-epic rules (#115).
+
+`clean-up-kanban` §1a and §1b define the epic child cap, its recorded override
+and the definition-of-done (DoD) card; `plan-issues` is where epics are created
+and cards nested, so it stops at the cap and creates and wires the DoD card.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SKILL = REPO_ROOT / ".agents" / "skills" / "plan-issues" / "SKILL.md"
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _phase(name: str) -> str:
+    """Return the flattened ``### Phase <name>`` section, up to the next heading.
+
+    Parameters
+    ----------
+    name : str
+        The phase number (e.g. ``"3"``).
+
+    Returns
+    -------
+    str
+        The section body with whitespace collapsed; headings inside code
+        fences don't end it.
+    """
+    lines = SKILL.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith(f"### Phase {name} "))
+    body: list[str] = []
+    in_fence = False
+    for line in lines[start + 1 :]:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif line.startswith("#") and not in_fence:
+            break
+        body.append(line)
+    return _flat("\n".join(body))
+
+
+# --- the child cap -----------------------------------------------------------
+
+
+def test_cap_comes_from_shared_kanban_config() -> None:
+    phase3 = _phase("3")
+    assert "`max-epic-children`" in phase3
+    assert "`.agents/skill-config/kanban.md`" in phase3
+    assert "default 20" in phase3
+    assert "~60" not in SKILL.read_text(encoding="utf-8"), "the cap replaces ~60"
+
+
+def test_cap_counts_every_sub_issue() -> None:
+    assert "sub_issues_summary.total" in _phase("2")
+    assert "open or closed" in _phase("3")
+
+
+def test_at_cap_includes_this_sessions_nestings() -> None:
+    assert "would go over" in _phase("3")
+
+
+def test_at_cap_offers_a_successor_epic() -> None:
+    phase3 = _phase("3")
+    assert "successor epic" in phase3
+    assert "`## Foundation`" in phase3
+
+
+def test_override_is_recorded_and_newest_wins() -> None:
+    assert "newest" in _phase("3")
+    phase5 = _phase("5")
+    assert "`Child cap override — YYYY-MM-DD: <N> (<reason>)`" in phase5
+    assert "this session" in phase5
+
+
+# --- the definition-of-done card ---------------------------------------------
+
+
+def test_new_epic_draft_carries_its_dod_card() -> None:
+    phase4 = _phase("4")
+    assert "`[Epic DoD] <epic title>`" in phase4
+    assert "`definition-of-done`" in phase4
+    assert "`## End-state`" in phase4
+    assert "one approval covers both" in phase4
+
+
+def test_dod_card_is_created_with_each_new_epic() -> None:
+    phase5 = _phase("5")
+    assert "create its DoD card" in phase5
+    assert "--label definition-of-done" in phase5
+
+
+def test_dod_card_wiring_both_ways_with_readback() -> None:
+    phase5 = _phase("5")
+    assert "the DoD card blocks the epic" in phase5
+    assert "blocks the DoD card" in phase5
+    assert "read back" in phase5
+
+
+def test_rehomed_cards_block_the_dod_card() -> None:
+    assert "new and re-homed" in _phase("5")
+
+
+def test_existing_epic_without_dod_card() -> None:
+    phase4 = _phase("4")
+    assert "has no open DoD card" in phase4
+    assert "user's OK" in phase4
+    assert "only DoD card is closed" in phase4
+    assert "open sub-issue labeled `definition-of-done`" in _phase("5")
+
+
+def test_dod_card_not_counted_for_would_be_epic() -> None:
+    phase5 = _phase("5")
+    assert "The DoD card doesn't count" in phase5
+    assert "A would-be epic gets no DoD card" in phase5
+
+
+def test_missing_label_comes_from_labels_json() -> None:
+    phase5 = _phase("5")
+    assert "`.github/repo-settings/labels.json`" in phase5
+    assert "gh label create definition-of-done" in phase5
+
+
+def test_story_ends_with_the_dod_card() -> None:
+    assert "last line names the DoD card" in _phase("5")
+
+
+# --- review fixes: §1a/§1b consistency ---------------------------------------
+
+
+def test_missing_dod_card_does_not_count_toward_the_cap() -> None:
+    phase3 = _phase("3")
+    assert "a missing DoD card doesn't count here" in phase3
+    assert "a DoD card Phase 5 would create" not in phase3
+
+
+def test_existing_epics_dod_card_is_found_in_phase_2() -> None:
+    phase2 = _phase("2")
+    assert '.name == "definition-of-done"' in phase2
+    assert "Phase 2 DoD lookup" in _phase("4")
+    phase5 = _phase("5")
+    assert "Phase 2 DoD lookup" in phase5
+    assert "step 4's lookup" not in phase5
+
+
+def test_new_dod_card_for_existing_epic_is_blocked_by_every_open_sibling() -> None:
+    assert "existing open sub-issues" in _phase("5")
+
+
+def test_existing_dod_to_epic_edge_is_not_wired_twice() -> None:
+    assert "only if the edge is missing" in _phase("5")
