@@ -10,6 +10,7 @@ hand through ``release.yml``. The semver bump is read from a PR label
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess  # nosec B404 -- fixed argv, in-repo git, no shell
 from pathlib import Path
 from typing import Any
@@ -164,7 +165,7 @@ def _release_steps() -> list[dict[str, Any]]:
 
 
 def _version_check() -> dict[str, Any]:
-    (step,) = [s for s in _release_steps() if "inputs.version" in str(s.get("env"))]
+    (step,) = [s for s in _release_steps() if "WOULD_PUBLISH" in s.get("env", {})]
     return step
 
 
@@ -235,8 +236,169 @@ def test_version_check_fails_without_publishing_on_a_mismatch(
     assert approved in result.stdout
 
 
+# --- release.yml publishes onto a tag pushed by a person, never creates it -----
+#
+# A repo can let only its admins create release tags (a tag ruleset). GitHub
+# Actions cannot be put on a ruleset's bypass list in a personally owned repo, so
+# the workflow must not need to create the tag: the release skill pushes it under
+# the user's own login, and the workflow only publishes onto it.
+
+
+def _tag_check() -> dict[str, Any]:
+    (step,) = [s for s in _release_steps() if "GH_TOKEN" in s.get("env", {})]
+    return step
+
+
+def test_release_checks_the_tag_after_the_version_and_before_publishing() -> None:
+    steps = _release_steps()
+    publish = _drafter_step(_load_workflow("release.yml"), "drafter")
+    assert (
+        steps.index(_version_check()) < steps.index(_tag_check()) < steps.index(publish)
+    )
+
+
+def test_the_tag_check_reads_its_inputs_only_through_env() -> None:
+    check = _tag_check()
+    assert check["env"]["APPROVED_VERSION"] == "${{ inputs.version }}"
+    assert check["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert check["env"]["REPO"] == "${{ github.repository }}"
+    assert "${{" not in check["run"]
+
+
+_FAKE_GH = """#!/bin/bash
+# Stands in for `gh api <path> --jq <expr>`: answers with the raw API JSON and
+# runs the step's own jq expression on it, as gh does.
+answer() { printf '%s' "$1" | jq -r "$5"; }  # $2..$5: api <path> --jq <expr>
+not_found() { echo '{"message":"Not Found","status":"404"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+case "$2" in
+  */git/ref/heads/main)
+    [ -n "${FAKE_MAIN:-}" ] || not_found
+    answer "{\\"object\\":{\\"type\\":\\"commit\\",\\"sha\\":\\"$FAKE_MAIN\\"}}" "$@" ;;
+  */git/ref/tags/*)
+    [ -n "${FAKE_TAG:-}" ] || not_found
+    answer "{\\"object\\":{\\"type\\":\\"${FAKE_TAG% *}\\",\\"sha\\":\\"${FAKE_TAG#* }\\"}}" "$@" ;;
+  */git/tags/*)
+    [ -n "${FAKE_TAG_TARGET:-}" ] || not_found
+    answer "{\\"object\\":{\\"type\\":\\"commit\\",\\"sha\\":\\"$FAKE_TAG_TARGET\\"}}" "$@" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+"""
+
+_MAIN = "a" * 40
+_OTHER = "b" * 40
+
+
+def _run_tag_check(
+    tmp_path: Path, tag: str, tag_target: str = "", main: str = _MAIN
+) -> subprocess.CompletedProcess[str]:
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("the fake gh runs the step's own jq expressions")
+    fake = tmp_path / "gh"
+    fake.write_text(_FAKE_GH)
+    fake.chmod(0o755)
+    return subprocess.run(  # nosec B603 B607 -- the workflow's own step script
+        ["bash", "-euo", "pipefail", "-c", _tag_check()["run"]],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": f"{tmp_path}:{Path(jq).parent}:/usr/bin:/bin",
+            "APPROVED_VERSION": "v0.2.0",
+            "REPO": "owner/repo",
+            "GH_TOKEN": "x",
+            "FAKE_MAIN": main,
+            "FAKE_TAG": tag,
+            "FAKE_TAG_TARGET": tag_target,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("tag", "tag_target"),
+    [(f"commit {_MAIN}", ""), (f"tag {'c' * 40}", _MAIN)],
+    ids=["lightweight", "annotated"],
+)
+def test_tag_check_passes_when_the_tag_is_at_main(
+    tmp_path: Path, tag: str, tag_target: str
+) -> None:
+    result = _run_tag_check(tmp_path, tag, tag_target)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_tag_check_fails_without_publishing_when_the_tag_is_missing(
+    tmp_path: Path,
+) -> None:
+    result = _run_tag_check(tmp_path, "")
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    assert "v0.2.0" in result.stdout
+    assert "missing, or the API call failed" in result.stdout
+    assert "release skill" in result.stdout
+    assert "Nothing was published" in result.stdout
+
+
+def test_tag_check_fails_without_publishing_when_main_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    result = _run_tag_check(tmp_path, f"commit {_MAIN}", main="")
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    assert "Nothing was published" in result.stdout
+
+
+def test_tag_check_fails_without_publishing_when_an_annotated_tag_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    result = _run_tag_check(tmp_path, f"tag {'c' * 40}", tag_target="")
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    assert "Nothing was published" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("tag", "tag_target"),
+    [(f"commit {_OTHER}", ""), (f"tag {'c' * 40}", _OTHER)],
+    ids=["lightweight", "annotated"],
+)
+def test_tag_check_fails_without_publishing_when_the_tag_is_not_at_main(
+    tmp_path: Path, tag: str, tag_target: str
+) -> None:
+    result = _run_tag_check(tmp_path, tag, tag_target)
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    assert _OTHER in result.stdout and _MAIN in result.stdout
+    assert "Nothing was published" in result.stdout
+    # A tag left at an old commit blocks every retry: the message says how out.
+    assert "git push origin :refs/tags/v0.2.0" in result.stdout
+
+
 def _skill_text(name: str) -> str:
     return (_REPO / ".agents" / "skills" / name / "SKILL.md").read_text()
+
+
+def test_release_skill_pushes_the_tag_before_publishing() -> None:
+    text = _skill_text("release")
+    step5 = text.split("## Step 5")[1].split("## Step 6")[0]
+    push = 'git push origin "$(git rev-parse origin/main):refs/tags/'
+    assert push in step5
+    assert step5.index(push) < step5.index("gh workflow run release.yml")
+    assert "git fetch origin" in step5
+    # A rejected push is a rule saying this user may not release: stop, never force.
+    assert "--force" not in step5 and " -f " not in step5
+    # main must not have moved between the push and the dispatch.
+    ls_remote = "git ls-remote origin refs/heads/main"
+    assert step5.index(push) < step5.index(ls_remote)
+    assert step5.index(ls_remote) < step5.index("gh workflow run release.yml")
+    # A tag stuck at an old commit has a way out, on the user's explicit OK, and
+    # the draft has changed since, so the release goes back for a fresh OK.
+    assert "git push origin :refs/tags/" in step5
+    assert "fresh OK" in step5
+    red_flags = text.split("## Red flags", 1)[1]
+    assert "Force-pushing a tag, or deleting one without the user's" in red_flags
+    assert "before the user's explicit OK" in red_flags
+    description = text.split("---", 2)[1]
+    assert "pushes the tag" in description
 
 
 def test_build_from_issue_mentions_release_check() -> None:
@@ -385,6 +547,16 @@ def test_readme_release_mentions_version_input_and_redraft() -> None:
     release = release[: release.index("## Prerequisites")]
     assert "`version`" in release
     assert "without publishing" in release
+    # The tag is pushed by a person before the workflow runs; the workflow never
+    # creates it, so a tag ruleset can keep releases to admins.
+    assert (
+        'git fetch origin && git push origin "$(git rev-parse origin/main):refs/tags/vX.Y.Z"'
+        in release
+    )
+    assert "and creates the tag" not in release
+    assert "refs/tags/v*" in release
+    # Only state what is true of every repo: no claim about this repo's live rules.
+    assert "This template's own repo has one" not in release
     assert "gh workflow run release-drafter.yml --ref main" in release
 
 
@@ -418,6 +590,11 @@ def test_runbook_release_dispatches_pass_the_version() -> None:
         assert '"version": "' in line, line
     assert "v9.9.9" in section5  # the wrong-version check
     assert "Check the version matches the approved one" in section5
+    # The publish needs the tag pushed first: the workflow never creates it.
+    section5e = section5[section5.index("### 5e.") :]
+    assert section5e.index(":refs/tags/v0.1.0") < section5e.index(
+        "gh workflow run release.yml"
+    )
 
 
 def test_runbook_has_the_optional_pat_path_and_init_caveat() -> None:
