@@ -194,7 +194,7 @@ Each skill reads `.agents/skill-config/<skill>.md` when the repo has one (see
 |---|---|---|
 | `build-from-issue` | Issue to merge-ready PR: brainstorm, spec and plan, TDD, E2E, acceptance audit, PR, follow-up | Branch pattern in its skill-config |
 | `plan-issues` | Decompose an idea or epic into issue cards on the board | — |
-| `clean-up-kanban` | Board review, epic template and hygiene rules | — |
+| `clean-up-kanban` | Board review, epic template and hygiene rules, epic child cap and definition-of-done card | `max-epic-children` (epic child cap) in `.agents/skill-config/clean-up-kanban.md` |
 | `resolve-pr-concerns` | Drive an open PR to merge-ready: reviewer rounds, CI, human reviews | `.github/pr-reviewer.json`; `.github/docs-only-paths.json` and `.github/skills-update-lane.json` (opt-in) |
 | `pr-check` | `make pr_check` under the single-flight lock | — |
 | `run-tests` | `make tests`, the fast iteration target | — |
@@ -577,7 +577,8 @@ workflow).
 | `minor` | Y | new functionality |
 | `patch`, or no label | Z | everything else |
 
-`make apply_repo_settings_bootstrap` creates the three labels. `build-from-issue`
+`make apply_repo_settings_bootstrap` creates these three, along with the other labels the
+skills apply (all listed in `.github/repo-settings/labels.json`). `build-from-issue`
 suggests a bump when it reads the card and applies the label once the PR exists.
 
 **Publishing** is the `release` skill's job. It finds the draft, shows its version and
