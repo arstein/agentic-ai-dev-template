@@ -87,6 +87,13 @@ if args[:1] == ["api"] and "/contents/.github/workflows/" in path:
         sys.exit(1)
     print(base64.b64encode(cfg.get("workflow", WORKFLOW).encode()).decode())
     sys.exit(0)
+if args[:1] == ["api"] and path.endswith("/environments/skills-update/secrets"):
+    if cfg.get("env_secrets_error"):
+        sys.stderr.write(cfg["env_secrets_error"] + "\n")
+        sys.exit(1)
+    for name in cfg.get("env_secrets", []):
+        print(name)
+    sys.exit(0)
 if args[:1] == ["api"] and path.endswith("/environments/skills-update") and method == "GET":
     if cfg.get("env_existing") is None:
         sys.stderr.write(not_found)
@@ -1302,6 +1309,183 @@ def test_environment_only_pat_leftover_mentions_no_app_key(
     assert _env_only(gh, monkeypatch) == 0
     out = capsys.readouterr().out
     assert "gh secret delete SKILLS_UPDATE_TOKEN --repo owner/repo" in out
+    assert "delete the old key" not in out
+
+
+# --- #135: the leftover warning, and which environment secrets are set -------------
+
+CLIENT_ID = "SKILLS_UPDATE_APP_CLIENT_ID"
+KEY = "SKILLS_UPDATE_APP_PRIVATE_KEY"
+PAT = "SKILLS_UPDATE_TOKEN"
+
+
+def _warning_placement(out: str, command: str, after: str) -> None:
+    """Check the warning prints once, unbulleted, after ``command``, before ``after``."""
+    assert out.count(app.LEFTOVER_WARNING) == 1
+    lines = out.splitlines()
+    at = next(i for i, line in enumerate(lines) if app.LEFTOVER_WARNING in line)
+    assert not lines[at].lstrip().startswith("- ")
+    assert next(i for i, line in enumerate(lines) if command in line) < at
+    assert at < next(i for i, line in enumerate(lines) if after in line)
+
+
+def test_move_steps_returns_only_commands() -> None:
+    assert app.move_steps("owner/repo", 777, None, [PAT], []) == [
+        "gh secret delete SKILLS_UPDATE_TOKEN --repo owner/repo"
+    ]
+    assert app.move_steps("owner/repo", 777, None, [], []) == []
+
+
+def test_main_leftover_warning_prints_once_after_the_commands(
+    gh: FakeGh,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(repo_secrets=[PAT])
+    assert _create(gh, tmp_path, monkeypatch) == 0
+    _warning_placement(
+        capsys.readouterr().out,
+        "gh secret delete SKILLS_UPDATE_TOKEN --repo owner/repo",
+        "Prove the install",
+    )
+
+
+def test_environment_only_leftover_warning_prints_once(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(repo_secrets=[PAT])
+    assert _env_only(gh, monkeypatch) == 0
+    _warning_placement(
+        capsys.readouterr().out,
+        "gh secret delete SKILLS_UPDATE_TOKEN --repo owner/repo",
+        "Prove it",
+    )
+
+
+def test_environment_only_no_leftovers_prints_no_warning(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "remove the copies" not in out
+    assert app.LEFTOVER_WARNING not in out
+
+
+_PAT_STEP = "gh secret set SKILLS_UPDATE_TOKEN --env skills-update --repo owner/repo"
+_KEY_STEP = (
+    "gh secret set SKILLS_UPDATE_APP_PRIVATE_KEY --env skills-update "
+    "--repo owner/repo < the-key.pem"
+)
+_CLIENT_STEP = "--body <client-id>"
+
+
+def test_environment_secrets_lists_known_names_in_order(gh: FakeGh) -> None:
+    gh.configure(env_secrets=[PAT, "OTHER", CLIENT_ID])
+    assert app.environment_secrets("owner/repo") == [CLIENT_ID, PAT]
+
+
+@pytest.mark.parametrize(
+    "present",
+    [[PAT], [CLIENT_ID, KEY], [PAT, CLIENT_ID, KEY]],
+    ids=["pat", "app", "both"],
+)
+def test_environment_only_all_set_says_nothing_to_set(
+    present: list[str],
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(env_secrets=present)
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "Already set in the environment: " in out
+    assert all(name in out for name in present)
+    assert "Nothing to set." in out
+    assert "gh secret set" not in out
+
+
+def test_environment_only_half_app_prints_only_the_missing_key_step(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(env_secrets=[CLIENT_ID])
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert _KEY_STEP in out
+    assert _PAT_STEP not in out
+    assert _CLIENT_STEP not in out
+    assert "Nothing to set." not in out
+
+
+def test_environment_only_pat_plus_half_app_is_not_complete(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The workflow fails on half an App even with the PAT set (skills-update.yml,
+    # "Detect configured secrets"), so this is not "nothing to set".
+    gh.configure(env_secrets=[PAT, CLIENT_ID])
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "Nothing to set." not in out
+    assert _KEY_STEP in out
+    assert (
+        "gh secret delete SKILLS_UPDATE_APP_CLIENT_ID --env skills-update "
+        "--repo owner/repo"
+    ) in out
+
+
+def test_environment_only_half_app_prints_only_the_missing_client_id_step(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(env_secrets=[KEY])
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert _CLIENT_STEP in out
+    assert "< the-key.pem" not in out
+    assert _PAT_STEP not in out
+
+
+def test_environment_only_none_set_prints_both_options(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert _PAT_STEP in out and _KEY_STEP in out and _CLIENT_STEP in out
+    assert "Already set" not in out
+
+
+def test_environment_only_unreadable_env_secrets_prints_full_steps(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(env_secrets_error="gh: HTTP 403")
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "Couldn't check which secrets are already set" in out
+    assert _PAT_STEP in out and _KEY_STEP in out and _CLIENT_STEP in out
+
+
+def test_environment_only_key_already_set_skips_the_old_key_note(
+    gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh.configure(env_secrets=[CLIENT_ID, KEY], repo_secrets=[KEY])
+    assert _env_only(gh, monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert "gh secret delete SKILLS_UPDATE_APP_PRIVATE_KEY --repo owner/repo" in out
     assert "delete the old key" not in out
 
 

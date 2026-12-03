@@ -84,6 +84,11 @@ SECRET_NAMES = (APP_CLIENT_ID_SECRET_NAME, APP_KEY_SECRET_NAME, PAT_SECRET_NAME)
 # the default branch, so a workflow run from any other branch gets no token.
 ENVIRONMENT = "skills-update"
 WORKFLOW_PATH = ".github/workflows/skills-update.yml"
+# Printed once, under the removal commands from move_steps, never as one of them.
+LEFTOVER_WARNING = (
+    "Until these are gone, a workflow on any branch can still read those copies "
+    "and mint the bot's token."
+)
 # The workflow's job that must run in the environment.
 WORKFLOW_JOB = "skills-update"
 _KEY_RE = re.compile(r"^(?P<indent>[ ]*)(?P<key>[A-Za-z0-9_-]+):[ ]*(?P<value>.*)$")
@@ -833,6 +838,37 @@ def leftover_secrets(repo: str, *, org_owned: bool) -> tuple[list[str], list[str
     )
 
 
+def environment_secrets(repo: str) -> list[str]:
+    """Return the skills-update secrets already set in ``repo``'s environment.
+
+    Parameters
+    ----------
+    repo : str
+        ``owner/name``.
+
+    Returns
+    -------
+    list[str]
+        The names in ``SECRET_NAMES`` order; other secrets are ignored.
+
+    Raises
+    ------
+    SetupError
+        The list could not be read.
+    """
+    out = _gh(
+        [
+            "api",
+            "--paginate",
+            f"repos/{repo}/environments/{ENVIRONMENT}/secrets",
+            "--jq",
+            ".secrets[].name",
+        ]
+    )
+    present = {line.strip() for line in out.splitlines() if line.strip()}
+    return [n for n in SECRET_NAMES if n in present]
+
+
 def move_steps(
     repo: str,
     repo_id: int,
@@ -860,7 +896,8 @@ def move_steps(
     Returns
     -------
     list[str]
-        One line per step; empty when nothing is left over.
+        One command per copy; empty when nothing is left over. Callers print
+        ``LEFTOVER_WARNING`` once after them.
     """
     steps = [f"gh secret delete {name} --repo {repo}" for name in repo_left]
     steps += [
@@ -872,11 +909,6 @@ def move_steps(
         "App's old key, that other repos still use)"
         for name in org_left
     ]
-    if steps:
-        steps.append(
-            "Until these are gone, a workflow on any branch can still read those "
-            "copies and mint the bot's token."
-        )
     return steps
 
 
@@ -1296,21 +1328,63 @@ def _environment_only(args: argparse.Namespace) -> None:
         if checked.owner_type == "Organization"
         else "https://github.com/settings/apps/<app-slug>"
     )
-    app_shared = bool({APP_CLIENT_ID_SECRET_NAME, APP_KEY_SECRET_NAME} & set(org_left))
+    app_names = {APP_CLIENT_ID_SECRET_NAME, APP_KEY_SECRET_NAME}
+    app_shared = bool(app_names & set(org_left))
     key = "an additional private key" if app_shared else "a new private key"
     print(
         f"The {environment} environment of {repo} is ready: only the default branch "
-        f"{checked.default_branch} can use it.\n"
-        "Put the secrets in it (each `gh secret set` prompts or reads stdin; never "
-        "put a token in argv):\n"
-        f"  - A PAT: gh secret set {PAT_SECRET_NAME} {scope}\n"
-        f"  - A GitHub App: copy its Client ID from {settings}, run "
-        f"gh secret set {APP_CLIENT_ID_SECRET_NAME} {scope} --body <client-id>, "
-        f"generate {key} on the same page, run "
-        f"gh secret set {APP_KEY_SECRET_NAME} {scope} < the-key.pem, then delete "
-        "the downloaded file."
+        f"{checked.default_branch} can use it."
     )
-    if APP_KEY_SECRET_NAME in repo_left and not app_shared:
+    try:
+        have = set(environment_secrets(repo))
+    except SetupError as exc:
+        have = set()
+        print(
+            f"Couldn't check which secrets are already set ({exc}); "
+            f"gh secret list {scope} shows them."
+        )
+    if have:
+        names = ", ".join(n for n in SECRET_NAMES if n in have)
+        print(f"Already set in the environment: {names}.")
+    client_cmd = f"gh secret set {APP_CLIENT_ID_SECRET_NAME} {scope} --body <client-id>"
+    key_cmd = f"gh secret set {APP_KEY_SECRET_NAME} {scope} < the-key.pem"
+    key_step_shown = False
+    lone_app = app_names & have
+    if len(lone_app) == 1:
+        # The workflow fails on half an App even with the PAT set ("Detect
+        # configured secrets"), so this is never complete: show the missing half.
+        if APP_KEY_SECRET_NAME in have:
+            print(
+                f"Set the App's other secret: copy its Client ID from {settings}, "
+                f"then run {client_cmd}."
+            )
+        else:
+            print(
+                f"Set the App's other secret: generate {key} on {settings}, run "
+                f"{key_cmd}, then delete the downloaded file."
+            )
+            key_step_shown = True
+        if PAT_SECRET_NAME in have:
+            (lone,) = lone_app
+            print(
+                "    Until then the nightly run fails, even with "
+                f"{PAT_SECRET_NAME} set. To use the PAT alone instead, delete the "
+                f"lone App secret: gh secret delete {lone} {scope}"
+            )
+    elif PAT_SECRET_NAME in have or app_names <= have:
+        print("Nothing to set.")
+    else:
+        print(
+            "Put the secrets in it (each `gh secret set` prompts or reads stdin; never "
+            "put a token in argv):\n"
+            f"  - A PAT: gh secret set {PAT_SECRET_NAME} {scope}\n"
+            f"  - A GitHub App: copy its Client ID from {settings}, run {client_cmd}, "
+            f"generate {key} on the same page, run {key_cmd}, then delete the "
+            "downloaded file."
+        )
+        key_step_shown = True
+    # The old key is only worth deleting once a new one replaced it here.
+    if key_step_shown and APP_KEY_SECRET_NAME in repo_left and not app_shared:
         print(
             "    Once the nightly run works, delete the old key on the App's page "
             "too: this script never kept it, so it can't be moved."
@@ -1325,6 +1399,7 @@ def _environment_only(args: argparse.Namespace) -> None:
         print("Then remove the copies outside the environment:")
         for line in steps:
             print(f"  - {line}")
+        print(f"    {LEFTOVER_WARNING}")
     print(
         'Prove it: run "skills update" by hand '
         f"(gh workflow run skills-update.yml --repo {repo})."
@@ -1407,6 +1482,7 @@ def _run(args: argparse.Namespace) -> None:
     if org_mode:
         done.append(_org_gap_note())
     leftovers: list[str] = []
+    copies_left = False  # leftovers are removal commands, so warn under them
     if environment:
         # The App exists by now: a failed read-only check must not abort (a rerun
         # would make a second App), so it becomes a Next line instead.
@@ -1426,12 +1502,15 @@ def _run(args: argparse.Namespace) -> None:
             ]
         else:
             leftovers = move_steps(repo, checked.repo_id, args.org, repo_left, org_left)
+            copies_left = bool(leftovers)
     print("\nDone:")
     for line in done:
         print(f"  - {line}")
     print("Next:")
     for line in leftovers:
         print(f"  - {line}")
+    if copies_left:
+        print(f"    {LEFTOVER_WARNING}")
     if lane_changed:
         print(
             f"  - Commit {LANE_FILE} and merge it to the default branch: the review "
