@@ -23,6 +23,7 @@ import re
 import shutil
 import stat
 import subprocess  # nosec B404 -- fixed argv, in-repo script, no shell
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -325,6 +326,77 @@ def test_action_yml_wires_root_template_mode_and_the_cli_env() -> None:
     # The CLI fetches each source: a token keeps it under the API rate limit.
     assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
     assert step["env"]["DISABLE_TELEMETRY"] == "1"
+
+
+def _action_step() -> dict:
+    action = yaml.safe_load((_SCRIPT.parent / "action.yml").read_text(encoding="utf-8"))
+    (step,) = action["runs"]["steps"]
+    return step
+
+
+def test_action_runs_lag_after_the_template_check_only_in_template_mode() -> None:
+    step = _action_step()
+    run = step["run"]
+    lag = 'skills-lock.mjs" lag --root "$SKILLS_ROOT"'
+    assert lag in run
+    # Inside the template branch, after the check.
+    assert run.index("scripts/init_template.py") < run.index(lag)
+    assert run.index(' check "${args[@]}"') < run.index(lag)
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+
+
+_FAKE_SKILLS_LOCK = """\
+const cmd = process.argv[2];
+console.log(`fake ${cmd} ${process.argv.slice(3).join(" ")}`);
+process.exit(Number(process.env[cmd === "check" ? "FAKE_CHECK_RC" : "FAKE_LAG_RC"]));
+"""
+
+
+def _run_action_step(
+    tmp_path: Path, check_rc: int, lag_rc: int, *, template: bool
+) -> subprocess.CompletedProcess[str]:
+    action_dir = tmp_path / "action"
+    action_dir.mkdir(exist_ok=True)
+    (action_dir / "skills-lock.mjs").write_text(_FAKE_SKILLS_LOCK, encoding="utf-8")
+    root = tmp_path / "root"
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    if template:
+        (root / "scripts" / "init_template.py").write_text("", encoding="utf-8")
+    env = {
+        **os.environ,
+        "SKILLS_ROOT": str(root),
+        "GITHUB_ACTION_PATH": str(action_dir),
+        "FAKE_CHECK_RC": str(check_rc),
+        "FAKE_LAG_RC": str(lag_rc),
+    }
+    bash = shutil.which("bash") or "bash"
+    return subprocess.run(  # nosec B603 -- fixed argv, the action's own script
+        [bash, "-eo", "pipefail", "-c", _action_step()["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("check_rc", "lag_rc", "expected"),
+    [(0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 2, 1)],
+)
+def test_action_reports_both_checks_and_fails_on_either(
+    tmp_path: Path, check_rc: int, lag_rc: int, expected: int
+) -> None:
+    result = _run_action_step(tmp_path, check_rc, lag_rc, template=True)
+    assert result.returncode == expected
+    assert "fake check" in result.stdout
+    assert "fake lag --root" in result.stdout
+
+
+def test_action_skips_lag_outside_template_mode(tmp_path: Path) -> None:
+    result = _run_action_step(tmp_path, 0, 1, template=False)
+    assert result.returncode == 0
+    assert "fake check" in result.stdout
+    assert "fake lag" not in result.stdout
 
 
 def test_the_cli_pin_is_exact() -> None:
@@ -798,3 +870,166 @@ def test_template_machinery_job_fetches_tags() -> None:
     )
     assert checkout.get("with", {}).get("fetch-depth") == 0
     assert checkout.get("with", {}).get("fetch-tags") is True
+
+
+# --- lag ---
+
+_FAKE_GH = """#!/usr/bin/env bash
+if [ -z "${FAKE_GH_EXIT:-}" ]; then
+  printf '%s' "$FAKE_RELEASE_JSON"
+  exit 0
+fi
+printf '%s\\n' "${FAKE_GH_STDERR:-}" >&2
+exit "$FAKE_GH_EXIT"
+"""
+
+
+def _template_lock_repo(
+    root: Path, ref: str | None, refs: tuple[str, ...] = ()
+) -> None:
+    """Write a version-2 template lock with two skills sharing ``ref`` (or none)."""
+    names = ("alpha", "beta")
+    per_skill = refs or (ref, ref)
+    skills = {}
+    for name, skill_ref in zip(names, per_skill, strict=True):
+        entry = {"source": "example/skills", "sourceType": "github"}
+        if skill_ref is not None:
+            entry["ref"] = skill_ref
+        entry["skillPath"] = f".agents/skills/{name}/SKILL.md"
+        entry["computedHash"] = "0" * 64
+        skills[name] = entry
+    _write_template_lock(root, json.dumps({"version": 2, "skills": skills}))
+
+
+def _release(tag: str, hours_ago: float) -> str:
+    published = datetime.now(UTC) - timedelta(hours=hours_ago)
+    return json.dumps(
+        {"tag_name": tag, "published_at": published.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    )
+
+
+def _lag(
+    tmp_path: Path,
+    answer: str | None = None,
+    *,
+    gh_exit: int | None = None,
+    gh_stderr: str = "",
+    actions: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    gh = tmp_path / "fake-gh"
+    gh.write_text(_FAKE_GH)
+    gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+    env["GH_CMD"] = str(gh)
+    env["FAKE_RELEASE_JSON"] = answer or ""
+    if gh_exit is not None:
+        env["FAKE_GH_EXIT"] = str(gh_exit)
+        env["FAKE_GH_STDERR"] = gh_stderr
+    if actions:
+        env["GITHUB_ACTIONS"] = "true"
+    return _node("lag", "--root", tmp_path, env=env)
+
+
+def test_lag_passes_when_the_lock_is_on_the_newest_release(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.5.0")
+    result = _lag(tmp_path, _release("v0.5.0", 100))
+    assert result.returncode == 0, result.stderr
+    assert "IN SYNC:" in result.stdout
+
+
+def test_lag_is_in_sync_when_the_lock_is_ahead_of_latest(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.6.0")
+    result = _lag(tmp_path, _release("v0.5.0", 100))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith("IN SYNC:")
+
+
+def test_lag_compares_versions_numerically_when_ahead(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.10.0")
+    result = _lag(tmp_path, _release("v0.9.0", 100))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith("IN SYNC:")
+
+
+def test_lag_warns_while_the_newest_release_is_under_a_day_old(
+    tmp_path: Path,
+) -> None:
+    _template_lock_repo(tmp_path, "v0.4.1")
+    result = _lag(tmp_path, _release("v0.5.0", 1))
+    assert result.returncode == 0, result.stderr
+    assert "LAG (warning):" in result.stdout
+    for text in ("v0.4.1", "v0.5.0", "release-pin-v0.5.0"):
+        assert text in result.stdout
+    assert "::warning::" not in result.stdout
+
+
+def test_lag_warning_is_an_actions_annotation_in_ci(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.4.1")
+    result = _lag(tmp_path, _release("v0.5.0", 1), actions=True)
+    assert result.returncode == 0, result.stderr
+    assert "::warning::" in result.stdout
+
+
+def test_lag_fails_once_the_newest_release_is_a_day_old(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.4.1")
+    result = _lag(tmp_path, _release("v0.5.0", 25))
+    assert result.returncode == 1, result.stderr
+    assert "LAG:" in result.stdout
+    assert "make skills_lock TAG=v0.5.0" in result.stdout
+    assert "re-pin skills" in result.stdout
+
+
+def test_lag_still_warns_just_under_a_day(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.4.1")
+    result = _lag(tmp_path, _release("v0.5.0", 23))
+    assert result.returncode == 0, result.stderr
+    assert "LAG (warning):" in result.stdout
+
+
+def test_lag_passes_with_no_published_release(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, "v0.5.0")
+    result = _lag(tmp_path, gh_exit=1, gh_stderr="gh: Not Found (HTTP 404)")
+    assert result.returncode == 0, result.stderr
+    assert "NO RELEASE:" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    ["gh: Bad credentials (HTTP 401)", "error connecting to api.github.com"],
+)
+def test_lag_fails_when_github_cannot_answer(tmp_path: Path, stderr: str) -> None:
+    _template_lock_repo(tmp_path, "v0.5.0")
+    result = _lag(tmp_path, gh_exit=1, gh_stderr=stderr)
+    assert result.returncode == 2
+    assert stderr in result.stderr
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "not json",
+        '{"tag_name": "v1.0.0"}',
+        '{"tag_name": "v1.0.0", "published_at": "soon"}',
+    ],
+)
+def test_lag_fails_on_an_unreadable_answer(tmp_path: Path, answer: str) -> None:
+    _template_lock_repo(tmp_path, "v0.5.0")
+    assert _lag(tmp_path, answer).returncode == 2
+
+
+def test_lag_counts_an_unpinned_lock_as_lagging(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, None)
+    result = _lag(tmp_path, _release("v0.5.0", 25))
+    assert result.returncode == 1, result.stderr
+    assert "LAG:" in result.stdout
+
+
+def test_lag_rejects_a_lock_whose_entries_disagree_on_ref(tmp_path: Path) -> None:
+    _template_lock_repo(tmp_path, None, refs=("v0.4.0", "v0.5.0"))
+    result = _lag(tmp_path, _release("v0.5.0", 25))
+    assert result.returncode == 2
+    assert "v0.4.0" in result.stderr and "v0.5.0" in result.stderr
+
+
+def test_lag_needs_the_template_lock(tmp_path: Path) -> None:
+    assert _lag(tmp_path, _release("v0.5.0", 25)).returncode == 2

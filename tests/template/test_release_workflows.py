@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess  # nosec B404 -- fixed argv, in-repo git, no shell
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,9 @@ def _drafter_step(
     workflow: dict[Any, Any], step_id: str | None = None
 ) -> dict[str, Any]:
     """Return the one release-drafter step, or the one with ``step_id``."""
-    (job,) = workflow["jobs"].values()
+    jobs = workflow["jobs"]
+    # release.yml has a second job (re-pin); release-drafter.yml has only one.
+    job = jobs["release"] if "release" in jobs else next(iter(jobs.values()))
     (step,) = [
         s
         for s in job["steps"]
@@ -95,7 +98,7 @@ def test_release_requires_summary_and_publishes() -> None:
 
     # Publishing tags the release target: only ever from main, never from a
     # branch run that would pin consumers to unmerged code.
-    (job,) = workflow["jobs"].values()
+    job = workflow["jobs"]["release"]
     assert job["if"] == "github.ref == 'refs/heads/main'"
 
     step = _drafter_step(workflow, "drafter")
@@ -159,8 +162,9 @@ def test_no_changelog_remains() -> None:
 
 
 def _release_steps() -> list[dict[str, Any]]:
-    (job,) = _load_workflow("release.yml")["jobs"].values()
-    steps: list[dict[str, Any]] = job["steps"]
+    steps: list[dict[str, Any]] = _load_workflow("release.yml")["jobs"]["release"][
+        "steps"
+    ]
     return steps
 
 
@@ -737,17 +741,56 @@ def test_the_shipped_release_skill_has_no_re_pin_step() -> None:
     assert "scripts/init_template.py" not in text.split("## Overview", 1)[1]
 
 
-def test_the_template_release_config_offers_the_re_pin_pr() -> None:
+def test_release_skill_judges_the_release_by_its_publish_job() -> None:
+    step5 = _skill_text("release").split("## Step 5")[1].split("## Step 6")[0]
+    assert 'select(.name == "publish release")' in step5
+    assert "go on to Step 6" in step5
+    assert "report the failure and stop" in step5  # publish job failed: unchanged
+
+
+def test_the_template_release_config_follows_the_re_pin_pr() -> None:
     config = _RELEASE_CONFIG.read_text()
-    section = config.split("## After Step 6: re-pin the skills", 1)[1]
-    # Offered, never automatic; opened on the user's OK and merged by the user.
-    assert "AskUserQuestion" in section
-    assert "git switch -c release-pin-vX.Y.Z origin/main" in section
-    assert "make skills_lock TAG=vX.Y.Z" in section
-    assert ".github/template-skills-lock.json" in section
-    assert "pr-check-scope" in section and "resolve-pr-concerns" in section
-    assert "The user merges it." in section
-    assert "Merging the re-pin PR, or opening it without the user's OK." in config
+    section = config.split("## After Step 6: follow the re-pin PR", 1)[1]
+    for needle in [
+        "re-pin skills",
+        "gh run view",
+        "gh pr list --head release-pin-vX.Y.Z",
+        "gh pr checks",
+        "gh pr view",
+        "auto-merge",
+        "already pinned",
+        "setup_skills_update_app.py",
+        "gh run rerun",
+        "make skills_lock TAG=vX.Y.Z",
+        "resolve-pr-concerns",
+    ]:
+        assert needle in section, needle
+    # A newer release: the job passes with no PR; an empty PR list has a branch.
+    assert "newer release exists" in section
+    # A failed auto-merge leaves the PR in place: follow it, never open a second.
+    failed = section.split("**It failed to turn on auto-merge**", 1)[1]
+    failed = failed.split("6. **Any other", 1)[0]
+    assert "already exists" in failed and "gh pr merge <n> --auto --squash" in failed
+    assert "git switch" not in failed
+    # After a re-run, wait for it and re-read the job before looking for the PR.
+    assert "gh run watch <run-id> --exit-status" in section
+    assert "only\n   then continue at step 2" in section
+    # Any other job failure is reported, the job re-run once fixed.
+    other = section.split("6. **Any other `re-pin skills` failure**", 1)[1]
+    other = other.split("7. **It can't run**", 1)[0]
+    assert "report the job's error" in other and "re-run the job" in other
+    # The merge may land a moment after green: wait on state, then report.
+    assert "mergeStateStatus" in section and "reviewDecision" in section
+    assert "no-hardcoded-waits" in section
+    # The by-hand PR follows the repo's normal PR rules.
+    by_hand = section.split("7. **It can't run**", 1)[1]
+    assert "pr-check-scope" in by_hand and "green CI" in by_hand
+    assert "AskUserQuestion" not in section  # no separate OK to open the fallback PR
+    assert "one-off OK" in section  # the fallback PR: the user merges it
+    assert (
+        "Merging the re-pin PR or turning on its auto-merge without the user's "
+        "one-off OK." in config
+    )
 
 
 def test_the_template_release_config_shows_the_changed_skills() -> None:
@@ -795,3 +838,450 @@ def test_release_skill_catches_dependabot_picking_the_bump() -> None:
     assert "gh label create skip-release" in step2
     assert "app/dependabot" in step2
     assert "--remove-label" in step2
+
+
+# --- the re-pin job: skeleton, template gate and token --------------------------
+
+_HAS_LOCK = "steps.template.outputs.has_lock == 'true'"
+
+
+def _re_pin_job() -> dict[str, Any]:
+    job: dict[str, Any] = _load_workflow("release.yml")["jobs"]["re-pin"]
+    return job
+
+
+def _re_pin_step(step_id: str) -> dict[str, Any]:
+    (step,) = [s for s in _re_pin_job()["steps"] if s.get("id") == step_id]
+    return step
+
+
+def _run_step(
+    step_id: str, tmp_path: Path, env: dict[str, str], cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # nosec B603 B607 -- the workflow's own step script
+        ["bash", "-euo", "pipefail", "-c", _re_pin_step(step_id)["run"]],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=cwd or tmp_path,
+        env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(tmp_path / "out"), **env},
+    )
+
+
+def _outputs(tmp_path: Path) -> dict[str, str]:
+    out = tmp_path / "out"
+    lines = out.read_text().splitlines() if out.exists() else []
+    return dict(line.split("=", 1) for line in lines)
+
+
+def test_release_job_exposes_the_published_tag() -> None:
+    job = _load_workflow("release.yml")["jobs"]["release"]
+    assert job["outputs"]["tag"] == "${{ steps.drafter.outputs.tag_name }}"
+
+
+def test_re_pin_job_wiring() -> None:
+    job = _re_pin_job()
+    assert job["name"] == "re-pin skills"
+    assert job["needs"] in ("release", ["release"])
+    assert job["if"] == "github.ref == 'refs/heads/main'"
+    assert job["environment"] == {"name": "skills-update", "deployment": False}
+    assert job["permissions"] == {"contents": "read"}
+    steps = job["steps"]
+    assert steps[0]["uses"] == "actions/checkout@v7"
+    assert steps[0]["with"] == {"ref": "main", "fetch-depth": 0, "fetch-tags": True}
+    (template_at,) = [i for i, s in enumerate(steps) if s.get("id") == "template"]
+    for step in steps[template_at + 1 :]:
+        assert _HAS_LOCK in step["if"], step
+    app = _re_pin_step("app")
+    assert app["uses"] == "actions/create-github-app-token@v3"
+    assert app["with"]["permission-contents"] == "write"
+    assert app["with"]["permission-pull-requests"] == "write"
+    assert "steps.secrets.outputs.has_app == 'true'" in app["if"]
+    runs = "\n".join(s["run"] for s in steps if "run" in s)
+    assert "${{" not in runs
+    assert "github.repository" not in runs
+
+
+def test_re_pin_secrets_reach_only_their_steps() -> None:
+    workflow = _load_workflow("release.yml")
+    assert "secrets." not in str(workflow.get("env", {}))
+    job = _re_pin_job()
+    assert "secrets." not in str(job.get("env", {}))
+    assert "secrets." not in str(workflow["jobs"]["release"])
+    holders = {
+        s["id"]
+        for s in job["steps"]
+        if "secrets." in str(s.get("env", {})) + str(s.get("with", {}))
+    }
+    assert holders == {"secrets", "app", "token"}
+    for step in job["steps"]:
+        assert "secrets." not in str(step.get("run", ""))
+
+
+@pytest.mark.parametrize("has_lock", [True, False])
+def test_re_pin_template_gate(tmp_path: Path, has_lock: bool) -> None:
+    if has_lock:
+        (tmp_path / ".github").mkdir()
+        (tmp_path / ".github" / "template-skills-lock.json").write_text("{}")
+    result = _run_step("template", tmp_path, {})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _outputs(tmp_path) == {"has_lock": "true" if has_lock else "false"}
+    if has_lock:
+        assert "::notice" not in result.stdout
+    else:
+        assert "::notice::" in result.stdout
+        assert ".github/template-skills-lock.json" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("app_id", "key", "pat", "app", "expected"),
+    [
+        ("id", "key", "", "tok", ("app", "tok")),
+        ("id", "key", "pat", "tok", ("app", "tok")),
+        ("", "", "pat", "", ("pat", "pat")),
+    ],
+    ids=["app", "app-beats-pat", "pat-alone"],
+)
+def test_re_pin_secret_probe_and_token_choice(
+    tmp_path: Path,
+    app_id: str,
+    key: str,
+    pat: str,
+    app: str,
+    expected: tuple[str, str],
+) -> None:
+    probe = _run_step(
+        "secrets", tmp_path, {"APP_CLIENT_ID": app_id, "APP_KEY": key, "PAT": pat}
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    assert _outputs(tmp_path) == {
+        "has_app": "true" if app_id else "false",
+        "has_pat": "true" if pat else "false",
+    }
+    (tmp_path / "out").unlink()
+    chosen = _run_step(
+        "token", tmp_path, {"APP_TOKEN": app, "SKILLS_UPDATE_TOKEN": pat}
+    )
+    assert chosen.returncode == 0, chosen.stdout + chosen.stderr
+    assert _outputs(tmp_path) == {"value": expected[1]}
+    assert f"::add-mask::{expected[1]}" in chosen.stdout
+
+
+@pytest.mark.parametrize(
+    ("app_id", "key"), [("id", ""), ("", "key")], ids=["only-id", "only-key"]
+)
+def test_re_pin_half_an_app_fails_the_probe(
+    tmp_path: Path, app_id: str, key: str
+) -> None:
+    result = _run_step(
+        "secrets", tmp_path, {"APP_CLIENT_ID": app_id, "APP_KEY": key, "PAT": "pat"}
+    )
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+
+
+def test_re_pin_without_any_secret_fails_and_says_how_to_recover(
+    tmp_path: Path,
+) -> None:
+    result = _run_step("token", tmp_path, {"APP_TOKEN": "", "SKILLS_UPDATE_TOKEN": ""})
+    assert result.returncode == 1
+    assert "setup_skills_update_app.py" in result.stdout
+    assert "already published" in result.stdout
+    assert "re-run" in result.stdout
+    assert "--no-lane" in result.stdout
+    assert "--environment-only" in result.stdout
+    assert "gh secret set SKILLS_UPDATE_TOKEN --env skills-update" in result.stdout
+    assert '"Cutting a release"' in result.stdout
+    assert "Staying up to date" not in result.stdout
+    assert "repo level" not in result.stdout
+    assert not (tmp_path / "out").exists()
+
+
+# --- the re-pin job: open the PR, auto-merge, close superseded PRs ----------------
+
+_FAKE_MAKE = r"""#!/bin/bash
+# Stands in for `make skills_lock TAG=vX`: records the tag in the lock, or not.
+tag="${2#TAG=}"
+if [ "${FAKE_MAKE_CHANGES:-1}" = 1 ]; then
+  sed "s/\"ref\": \"[^\"]*\"/\"ref\": \"$tag\"/" .github/template-skills-lock.json > lock.tmp
+  mv lock.tmp .github/template-skills-lock.json
+fi
+"""
+
+_FAKE_RE_PIN_GH = """#!/bin/bash
+# Logs every call; answers the re-pin step's gh calls, running its own --jq on
+# canned JSON as gh does.
+printf '%s\\n' "$*" >> "$GH_LOG"
+jqexpr() { while [ $# -gt 0 ]; do [ "$1" = --jq ] && { printf '%s' "$2"; return; }; shift; done; }
+case "$1 $2" in
+  "release view") printf '%s\\n' "$FAKE_LATEST" ;;
+  "pr list")
+    case "$*" in
+      *--head*)
+        if [ -n "${FAKE_OPEN_PR:-}" ]; then
+          json="[{\\"number\\":$FAKE_OPEN_PR,\\"isCrossRepository\\":false}]"
+        else
+          json="[]"
+        fi ;;
+      *) json="${FAKE_OTHER_PINS:-[]}" ;;
+    esac
+    printf '%s' "$json" | jq -r "$(jqexpr "$@")" ;;
+  "pr create") echo https://github.com/o/r/pull/42 ;;
+  "pr merge") exit "${FAKE_MERGE_RC:-0}" ;;
+  "pr close") ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+"""
+
+_NO_OTHER_PINS = "[]"
+
+
+def _git(cwd: Path, *args: str) -> str:
+    git = shutil.which("git")
+    assert git is not None
+    return subprocess.run(  # nosec B603 -- fixed argv, local temp repos
+        [git, *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(cwd),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        },
+    ).stdout
+
+
+_LOCK = '{"skills": {"a": {"ref": "v0.5.0"}}}\n'
+
+
+def _run_open_pr(
+    tmp_path: Path,
+    tag: str = "v0.6.0",
+    before: Callable[[Path], None] | None = None,
+    **fake: str,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    """Run the open-pr step in a clone of a bare origin; return (result, origin, gh log)."""
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("the fake gh runs the step's own jq expressions")
+    home = tmp_path / "home"
+    home.mkdir()
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "-q", "--bare", "-b", "main")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "switch", "-q", "-C", "main")
+    (clone / ".github").mkdir()
+    (clone / ".github" / "template-skills-lock.json").write_text(_LOCK)
+    _git(clone, "add", ".")
+    _git(clone, "commit", "-q", "-m", "init")
+    _git(clone, "push", "-q", "origin", "main")
+    if before is not None:
+        before(origin)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, text in (("make", _FAKE_MAKE), ("gh", _FAKE_RE_PIN_GH)):
+        (bindir / name).write_text(text)
+        (bindir / name).chmod(0o755)
+    gh_log = tmp_path / "gh.log"
+    gh_log.touch()
+    env = {
+        "PATH": f"{bindir}:{Path(jq).parent}:/usr/bin:/bin",
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "GH_LOG": str(gh_log),
+        "TAG": tag,
+        "GH_TOKEN": "x",
+        "BASE": "main",
+        "FAKE_LATEST": tag,
+        **fake,
+    }
+    result = subprocess.run(  # nosec B603 B607 -- the workflow's own step script
+        ["bash", "-euo", "pipefail", "-c", _re_pin_step("open-pr")["run"]],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=clone,
+        env=env,
+    )
+    return result, origin, gh_log
+
+
+def _lock_on(origin: Path, branch: str) -> str:
+    return _git(origin, "show", f"{branch}:.github/template-skills-lock.json")
+
+
+def test_re_pin_opens_the_pr_and_turns_on_auto_merge(tmp_path: Path) -> None:
+    result, origin, gh_log = _run_open_pr(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"ref": "v0.6.0"' in _lock_on(origin, "release-pin-v0.6.0")
+    log = gh_log.read_text()
+    assert "pr create" in log
+    assert "--base main" in log
+    assert "--head release-pin-v0.6.0" in log
+    assert "Pin the template's skills to v0.6.0" in log
+    assert log.index("pr create") < log.index("pr merge 42 --auto --squash")
+    author = _git(origin, "log", "-1", "--format=%an", "release-pin-v0.6.0")
+    assert author.strip() == "github-actions[bot]"
+    assert "pull/42" in (tmp_path / "summary").read_text()
+
+
+def test_re_pin_is_a_no_op_when_already_pinned(tmp_path: Path) -> None:
+    result, _, gh_log = _run_open_pr(tmp_path, FAKE_MAKE_CHANGES="0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "already pinned to v0.6.0" in result.stdout
+    assert "pr create" not in gh_log.read_text()
+
+
+def test_re_pin_converges_on_an_existing_pr(tmp_path: Path) -> None:
+    result, _, gh_log = _run_open_pr(tmp_path, FAKE_OPEN_PR="7")
+    assert result.returncode == 0, result.stdout + result.stderr
+    log = gh_log.read_text()
+    assert "pr create" not in log
+    assert "pr merge 7 --auto --squash" in log
+
+
+def _plant_unrelated_branch(origin: Path, tmp_path: Path) -> None:
+    stray = tmp_path / "stray"
+    _git(tmp_path, "clone", "-q", str(origin), str(stray))
+    _git(stray, "switch", "-q", "--orphan", "x")
+    (stray / "junk.txt").write_text("junk")
+    _git(stray, "add", ".")
+    _git(stray, "commit", "-q", "-m", "unrelated")
+    _git(stray, "push", "-q", "origin", "x:release-pin-v0.6.0")
+
+
+def test_re_pin_overwrites_a_leftover_branch(tmp_path: Path) -> None:
+    result, origin, gh_log = _run_open_pr(
+        tmp_path, before=lambda o: _plant_unrelated_branch(o, tmp_path)
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pr create" in gh_log.read_text()
+    assert '"ref": "v0.6.0"' in _lock_on(origin, "release-pin-v0.6.0")
+    assert "junk.txt" not in _git(origin, "ls-tree", "-r", "release-pin-v0.6.0")
+
+
+def test_re_pin_fails_loudly_when_auto_merge_cannot_be_turned_on(
+    tmp_path: Path,
+) -> None:
+    result, _, _ = _run_open_pr(tmp_path, FAKE_MERGE_RC="1")
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    assert "gh pr merge 42 --auto --squash" in result.stdout
+
+
+def test_re_pin_closes_superseded_re_pin_prs(tmp_path: Path) -> None:
+    others = (
+        '[{"number":5,"headRefName":"release-pin-v0.5.1","isCrossRepository":false},'
+        '{"number":9,"headRefName":"release-pin-v0.5.1","isCrossRepository":true},'
+        '{"number":11,"headRefName":"skills-update","isCrossRepository":false},'
+        '{"number":42,"headRefName":"release-pin-v0.6.0","isCrossRepository":false}]'
+    )
+    result, _, gh_log = _run_open_pr(tmp_path, FAKE_OTHER_PINS=others)
+    assert result.returncode == 0, result.stdout + result.stderr
+    closes = [line for line in gh_log.read_text().splitlines() if "pr close" in line]
+    assert len(closes) == 1
+    assert closes[0].startswith("pr close 5 ")
+    assert "--delete-branch" in closes[0]
+    assert "#42" in closes[0]
+    assert "v0.6.0" in closes[0]
+
+
+def test_re_pin_closes_superseded_prs_on_the_existing_pr_path(tmp_path: Path) -> None:
+    others = (
+        '[{"number":5,"headRefName":"release-pin-v0.5.1","isCrossRepository":false},'
+        '{"number":7,"headRefName":"release-pin-v0.6.0","isCrossRepository":false}]'
+    )
+    result, _, gh_log = _run_open_pr(tmp_path, FAKE_OPEN_PR="7", FAKE_OTHER_PINS=others)
+    assert result.returncode == 0, result.stdout + result.stderr
+    closes = [line for line in gh_log.read_text().splitlines() if "pr close" in line]
+    assert len(closes) == 1
+    assert closes[0].startswith("pr close 5 ")
+    assert "#7" in closes[0]
+
+
+def test_re_pin_push_auth_is_the_skills_update_actions_push_step() -> None:
+    action = yaml.safe_load(
+        (_GITHUB / "actions" / "skills-update" / "action.yml").read_text()
+    )
+    (twin,) = [
+        s
+        for s in action["runs"]["steps"]
+        if s.get("name") == "Push with the token input"
+    ]
+    assert _re_pin_step("push-auth")["run"] == twin["run"]
+
+
+def test_re_pin_push_auth_runs_last_before_open_pr() -> None:
+    ids = [s.get("id") for s in _re_pin_job()["steps"]]
+    assert ids.index("setup-node") < ids.index("push-auth")
+    assert ids.index("push-auth") + 1 == ids.index("open-pr")
+
+
+def test_re_pin_never_moves_the_pin_backwards(tmp_path: Path) -> None:
+    result, origin, gh_log = _run_open_pr(tmp_path, tag="v0.5.0", FAKE_LATEST="v0.6.0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "::notice::" in result.stdout
+    assert "v0.5.0" in result.stdout
+    assert "v0.6.0" in result.stdout
+    assert "pr create" not in gh_log.read_text()
+    assert "release-pin-v0.5.0" not in _git(origin, "branch", "--list")
+
+
+def test_re_pin_proceeds_when_the_latest_release_is_older(tmp_path: Path) -> None:
+    result, _, gh_log = _run_open_pr(tmp_path, FAKE_LATEST="v0.5.1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pr create" in gh_log.read_text()
+
+
+def test_re_pin_compares_versions_numerically(tmp_path: Path) -> None:
+    result, _, gh_log = _run_open_pr(tmp_path, tag="v0.9.0", FAKE_LATEST="v0.10.0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "::notice::" in result.stdout
+    assert "pr create" not in gh_log.read_text()
+
+
+def test_re_pin_steps_read_the_tag_only_through_env() -> None:
+    step = _re_pin_step("open-pr")
+    assert step["env"]["TAG"] == "${{ needs.release.outputs.tag }}"
+    assert step["env"]["GH_TOKEN"] == "${{ steps.token.outputs.value }}"
+    assert step["env"]["BASE"] == "main"
+    assert _re_pin_step("push-auth")["env"]["PUSH_TOKEN"] == (
+        "${{ steps.token.outputs.value }}"
+    )
+    setup = _re_pin_step("setup-node")
+    assert setup["uses"] == "actions/setup-node@v7"
+    assert setup["with"] == {"node-version": "22"}
+
+
+def test_readme_covers_the_automatic_re_pin_and_its_secrets() -> None:
+    readme = " ".join(_readme().split())
+    release = readme.split("## Cutting a release", 1)[1].split("## Prerequisites")[0]
+    for needle in [
+        "re-pin skills",
+        "release-pin-vX.Y.Z",
+        "auto-merge",
+        "setup_skills_update_app.py --repo",
+        "--no-lane",
+        "gh secret list --env skills-update",
+        ".deployment_branch_policy",
+        "24 hours",
+    ]:
+        assert needle in release, needle
+    assert "There is no re-pin step" not in readme
+    own_repo = release.split("**In your own repo**", 1)[1]
+    assert "does nothing in your repo" in " ".join(own_repo.split())
+    assert "environment: skills-update" in own_repo
+    drift = readme.split("## The drift check", 1)[1].split("## Cutting a release")[0]
+    for needle in ["LAG (warning):", "LAG:", "IN SYNC:", "24 hours"]:
+        assert needle in drift, needle
