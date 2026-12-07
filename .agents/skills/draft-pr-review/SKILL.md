@@ -53,6 +53,30 @@ before writing there).
 4. **Re-grade against the repo's own rules.** Read `.agents/rules/` and the specs the
    PR cites. A finding that breaks a written rule or a recorded decision is at least
    **Should fix**, even when the finder called it a nit.
+
+   **New model calls need one small live-model run before merge.** Check every PR for
+   this, whether or not the finder raised it. It applies to two kinds of change:
+   - **Direct calls.** A new call to a model API, client or gateway; a new prompt or
+     model role; or a change to batching, rounds, concurrency or per-call context.
+   - **Agent loops.** A new agent or skill run by an agent harness; or a change to
+     one's prompt, tools, turn cap, reasoning effort, or the inputs it is handed at
+     the start of the loop.
+
+   Look in the PR body, test plan and comments for evidence of at least one run
+   against the real model on a **bounded** input (a small dataset, a `--limit`, one
+   batch, one agent rather than a whole run). The evidence names the trace or session
+   in the repo's tracing tool and gives the cost and the share of input tokens read
+   from the prompt cache. For direct calls, it also gives the call count and the
+   largest input tokens on any one call. For an agent loop, it also gives, per agent,
+   the turns, the input tokens of the first call (the start-of-loop size) and the
+   largest input tokens on any one turn. Compare the counts with what the spec or
+   issue expected. Tests against fake models or stubbed agents don't count.
+
+   A missing live run is **Should fix**. It is **Blocking** when the calls fan out
+   over a set that grows with the input (records, documents, users, items) and
+   nothing caps the spend: no budget, and for an agent no turn cap or deadline. Unit
+   tests with fakes cannot catch a fan-out that turns an expected few dozen calls
+   into thousands.
 5. **Check every suggested fix, not just every finding.** Before a comment proposes
    a rule (what a flag means, what counts in a total, what a field holds), find every
    existing statement of that rule: the code that implements it, the specs and
