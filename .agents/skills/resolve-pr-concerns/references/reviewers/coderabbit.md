@@ -46,6 +46,11 @@ prose names no vendor; read this file before interpreting a review when
   | `⚠️ Action not completed` / `Pull request base or head changed.` | `failed`: the same abort (a push, or `main` moving under it) | observed on a CodeRabbit trial |
   | `Review finished.` + the incremental note | never a full review |
 
+  The reply may be absent: CodeRabbit can submit the full review and only edit its
+  existing summary comment. With no reply in a request's window, `reviewer_state.py`
+  counts the request `finished` once a CodeRabbit summary review is submitted after
+  it (and before the next request), unless an incremental trigger shares the window.
+
 - **(observed)** **How an incremental review ends.** The reply to
   `@coderabbitai review` carries the incremental note ("CodeRabbit is an
   incremental review system…"), and the `incremental_review_*_pattern` fields

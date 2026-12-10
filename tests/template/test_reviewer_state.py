@@ -2457,3 +2457,79 @@ def test_collect_state_with_the_shipped_config_reports_no_reviewer(
         assert state["incremental_review_on_head"] is False
         assert state["review_running"] is False
         assert state["unthreaded_findings"] == []
+
+
+# Final review with no command reply: the reviewer may submit the review and only
+# edit its existing summary comment, posting no reply to the request at all.
+
+_FULL_REVIEW = _rabbit(
+    "**Actionable comments posted: 2**", submitted="2026-10-05T12:08:00Z"
+)
+
+
+def test_a_review_submitted_after_an_unanswered_request_finishes_it() -> None:
+    comments = [_command("2026-10-05T12:00:00Z")]
+    assert _outcome(comments, [_FULL_REVIEW]) == "finished"
+
+
+def test_a_clean_review_submitted_after_an_unanswered_request_finishes_it() -> None:
+    clean = _rabbit(
+        "No actionable comments were generated in the recent review.",
+        submitted="2026-10-05T12:08:00Z",
+    )
+    assert _outcome([_command("2026-10-05T12:00:00Z")], [clean]) == "finished"
+
+
+def test_a_review_before_an_unanswered_request_does_not_finish_it() -> None:
+    early = _rabbit(
+        "**Actionable comments posted: 2**", submitted="2026-10-05T11:50:00Z"
+    )
+    assert _outcome([_command("2026-10-05T12:00:00Z")], [early]) == "pending"
+
+
+def test_an_incremental_trigger_in_the_window_keeps_an_unanswered_request_pending() -> (
+    None
+):
+    comments = [
+        _command("2026-10-05T12:00:00Z"),
+        _command("2026-10-05T12:01:00Z", body="@coderabbitai review"),
+    ]
+    assert _outcome(comments, [_FULL_REVIEW]) == "pending"
+
+
+def test_a_review_in_a_later_window_finishes_only_the_later_request() -> None:
+    """The review lands after the second request: the first request's window ends."""
+    comments = [
+        _command("2026-10-05T11:00:00Z"),
+        _comment(_FULL_FAILED, "2026-10-05T11:00:08Z", "2026-10-05T11:00:11Z"),
+        _command("2026-10-05T12:00:00Z"),
+    ]
+    assert _outcome(comments, [_FULL_REVIEW]) == "finished"
+    assert _outcome(comments[:2], [_FULL_REVIEW]) == "failed"
+
+
+def test_a_dismissed_or_non_summary_review_does_not_finish_an_unanswered_request() -> (
+    None
+):
+    comments = [_command("2026-10-05T12:00:00Z")]
+    dismissed = {**_FULL_REVIEW, "state": "DISMISSED"}
+    chatter = _rabbit("Thanks for the update.", submitted="2026-10-05T12:08:00Z")
+    assert _outcome(comments, [dismissed, chatter]) == "pending"
+
+
+def test_a_human_review_does_not_finish_an_unanswered_request() -> None:
+    human = _review(
+        "**Actionable comments posted: 2**",
+        login="a-human",
+        submitted="2026-10-05T12:08:00Z",
+    )
+    assert _outcome([_command("2026-10-05T12:00:00Z")], [human]) == "pending"
+
+
+def test_a_running_reply_still_waits_even_with_a_review_after_the_request() -> None:
+    """With a reply present, only the reply decides (the pre-existing behavior)."""
+    comments = [
+        _command("2026-10-05T12:00:00Z"),
+        _comment(_IN_PROGRESS, "2026-10-05T12:00:08Z"),
+    ]
+    assert _outcome(comments, [_FULL_REVIEW]) == "pending"

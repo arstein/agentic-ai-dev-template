@@ -18,7 +18,9 @@ agent everything it needs to decide its next step (a ``BEHIND`` base is one of t
 Also returns ``final_review_outcome``: the reviewer's one final full review, requested
 with the adapter's ``final_review_comment`` once incremental reviews are clean. It is
 judged from the reviewer's reply to that command (``command_reply_marker``), which the
-reviewer edits in place when the review ends -- never from its status check.
+reviewer edits in place when the review ends -- never from its status check. When the
+reviewer posts no reply to a request, a summary review it submitted after that request
+(and before the next one) finishes it, unless an incremental trigger shares the window.
 
 Also returns ``rate_limit``: whether the reviewer refused the newest review request
 (trigger or final-review comment) for its rate limit, and when to retry. Such a
@@ -1073,7 +1075,12 @@ def _classify(
     reviews: Sequence[Mapping[str, Any]],
     adapter: ReviewerAdapter,
 ) -> str:
-    """Classify one full-review request from the replies before the next request."""
+    """Classify one full-review request from what followed it before the next one.
+
+    The reviewer's command replies decide. A request with no reply at all is
+    ``"finished"`` once the reviewer submits a live summary review in its window,
+    unless an incremental trigger shares that window.
+    """
     done = adapter.final_review_done_pattern
     failed = adapter.final_review_failed_pattern
     partial = adapter.final_review_partial_pattern
@@ -1097,6 +1104,21 @@ def _classify(
     # to some other request.
     limited = adapter.rate_limited_pattern
     refused = limited is not None and any(limited.search(b) for b in bodies)
+    # No reply at all: the reviewer may submit the review without answering the
+    # request (it only edits its existing summary comment). A summary review
+    # submitted in the window then counts, unless an incremental command shares
+    # the window, since that review may be the other command's.
+    if not replies and not incremental:
+        for review in reviews:
+            submitted = review.get("submitted_at") or ""
+            if (
+                ((review.get("user") or {}).get("login")) in adapter.bot_logins
+                and _live(review)
+                and _is_summary(review.get("body") or "", adapter)
+                and start <= submitted
+                and (end is None or submitted < end)
+            ):
+                return "finished"
     if refused or incremental or any(not partial.search(b) for b in bodies):
         replies = []
     for reply in replies:
@@ -1126,7 +1148,8 @@ def final_review_outcome(
     ``"not_required"`` when the adapter has no final review; ``"not_requested"``
     when nobody posted ``final_review_comment`` as a whole comment; otherwise
     ``"finished"`` if any request finished, else the newest request's ``"failed"``
-    or ``"pending"``. Not tied to the head SHA: fixes after the full review are
+    or ``"pending"``. A request is judged from the reviewer's replies, or, when it
+    got none, from a summary review submitted before the next request. Not tied to the head SHA: fixes after the full review are
     re-checked incrementally, through ``review_verdict``.
     """
     if adapter.final_review_comment is None:
